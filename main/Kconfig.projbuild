@@ -1,0 +1,45 @@
+menu "A1 Bridge Configuration"
+
+    config A1_WIFI_SSID
+        string "Wi-Fi SSID (2.4GHz only)"
+        default "YOUR_WIFI_SSID"
+        help
+            ESP32-S3 only supports 2.4GHz Wi-Fi.
+
+    config A1_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default "YOUR_WIFI_PASSWORD"
+
+    config A1_MDNS_HOSTNAME
+        string "mDNS hostname (without .local)"
+        default "a1-bridge"
+        help
+            The PC connects to <hostname>.local:TCP_PORT.
+            Change this if you have more than one bridge on the same LAN.
+
+    config A1_TCP_PORT
+        int "TCP server port"
+        range 1024 65535
+        default 8888
+        help
+            The ESP32-S3 is the TCP server because WSL2 is behind NAT.
+
+    config A1_CTRL_PORT
+        int "Control server port (MOTOR ON / MOTOR OFF / STATUS)"
+        range 1024 65535
+        default 8889
+        help
+            Separate ASCII control channel used by the PC viewer's "开始测量" button.
+            The A1 motor stays OFF by default; send "MOTOR ON" to this port to start it.
+
+    config A1_TS_PORT
+        int "Scan acquisition timestamp port (T <seq> <esp_us>)"
+        range 1024 65535
+        default 8891
+        help
+            Per-frame acquisition timestamp channel: the firmware detects the 5-byte
+            legacy RPLIDAR node that starts each 360-degree scan (S bit) and emits
+            "T <seq> <esp_us>\n" on this port. The PC PTY bridge pairs the timestamps
+            with the data stream to stamp /scan with the real acquisition time.
+
+endmenu
