@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -795,7 +796,11 @@ static volatile uint32_t g_retry_count = 0;   // 本次录制自动重试次数
 // session 为本次录制会话号(客户端可带 sessionId，重复 start/stop 幂等回 ack) =====
 static uint32_t g_boot_id = 0;
 static volatile uint32_t g_session = 0;       // 当前/最近录制 sessionId(0=无)
-static float g_ranges[360];
+static int16_t g_ranges_mm[360];
+typedef struct { uint32_t seq; int64_t esp_ms; int16_t mm[360]; } scan_frame_t;
+static QueueHandle_t g_scan_queue = nullptr;
+static volatile uint32_t g_scan_dropped = 0;
+static int64_t g_frame_start_ms = 0;
 static bool g_ranges_init = false;
 static const char RELAY_PAGE[] =
 "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>A1 IMU 控制 · 录制</title>\n"
@@ -1778,10 +1783,10 @@ static void relay_send_web(const char *s) { for (int i=0;i<4;i++) if (g_web_fds[
 static void relay_status(void) {
     char buf[448];
     long long rx_age = g_last_rx_us ? (esp_timer_get_time() - g_last_rx_us) / 1000 : -1;
-    snprintf(buf, sizeof(buf), "{\"type\":\"status\",\"boot_id\":%u,\"session\":%u,\"phone\":%s,\"scan\":%u,\"motor\":%s,\"vcp\":%s,\"recording\":%s,\"rx\":%u,\"nodes\":%u,\"rxAge\":%lld,\"txerr\":%d,\"sent\":%u,\"perr\":%d,\"retry\":%u}",
+    snprintf(buf, sizeof(buf), "{\"type\":\"status\",\"boot_id\":%u,\"session\":%u,\"phone\":%s,\"scan\":%u,\"motor\":%s,\"vcp\":%s,\"recording\":%s,\"rx\":%u,\"nodes\":%u,\"rxAge\":%lld,\"txerr\":%d,\"sent\":%u,\"perr\":%d,\"retry\":%u,\"scanDrop\":%u,\"sbDrop\":%d,\"heap\":%u}",
              (unsigned)g_boot_id, (unsigned)g_session,
              g_phone_fd >= 0 ? "true" : "false", (unsigned)g_scan_events, g_motor_on?"true":"false", g_vcp?"true":"false", g_recording?"true":"false",
-             (unsigned)g_rx_raw_bytes, (unsigned)g_nodes, rx_age, g_scan_cmd_err, (unsigned)g_scan_sent, g_phone_send_err, (unsigned)g_retry_count);
+             (unsigned)g_rx_raw_bytes, (unsigned)g_nodes, rx_age, g_scan_cmd_err, (unsigned)g_scan_sent, g_phone_send_err, (unsigned)g_retry_count, (unsigned)g_scan_dropped, (int)g_rx_stream_drops, (unsigned)esp_get_free_heap_size());
     relay_send_web(buf);
 }
 static void relay_log_web(const char *msg) {
@@ -1789,30 +1794,32 @@ static void relay_log_web(const char *msg) {
     snprintf(buf, sizeof(buf), "{\"type\":\"log\",\"msg\":\"%s\"}", msg);
     relay_send_web(buf);
 }
-static void relay_send_scan(void) {
-    if (g_phone_fd < 0) { g_phone_send_err++; return; }
-    static char buf[4096];
-    int n = snprintf(buf, sizeof(buf), "{\"type\":\"a1\",\"esp_ms\":%lld,\"data\":{\"ranges\":[",
-                     (long long)(esp_timer_get_time() / 1000));
-    for (int i = 0; i < 360; i++) {
-        if (n > (int)sizeof(buf) - 32) break;
-        int w = (g_ranges[i] < 0) ? snprintf(buf + n, sizeof(buf) - n, "%snull", i ? "," : "")
-                                  : snprintf(buf + n, sizeof(buf) - n, "%s%.2f", i ? "," : "", g_ranges[i]);
-        if (w < 0) break;
-        n += w;
+static void relay_scan_tx_task(void *arg) { (void)arg; static char buf[4096]; scan_frame_t fr;
+  while (1) { if (xQueueReceive(g_scan_queue, &fr, portMAX_DELAY) != pdTRUE) continue;
+    if (g_phone_fd < 0) { g_phone_send_err++; continue; }
+    int n = snprintf(buf, sizeof(buf), "{\"type\":\"a1\",\"seq\":%u,\"esp_ms\":%lld,\"data\":{\"ranges\":[", (unsigned)fr.seq, (long long)fr.esp_ms);
+    for (int i = 0; i < 360 && n < (int)sizeof(buf) - 16; i++) {
+      if (fr.mm[i] < 0) n += snprintf(buf+n, sizeof(buf)-n, "%snull", i?",":"");
+      else n += snprintf(buf+n, sizeof(buf)-n, "%s%d.%02d", i?",":"", fr.mm[i]/1000, (fr.mm[i]%1000)/10);
     }
-    if (n > (int)sizeof(buf) - 8) n = (int)sizeof(buf) - 8;
-    snprintf(buf + n, sizeof(buf) - n, "]}}");
+    snprintf(buf+n, sizeof(buf)-n, "]}}");
     if (relay_send(g_phone_fd, buf) == ESP_OK) g_scan_sent++; else g_phone_send_err++;
+  } }
+static void relay_enqueue_scan(void) {
+  if (!g_scan_queue) return;
+  static scan_frame_t fr;
+  fr.seq = g_scan_events; fr.esp_ms = g_frame_start_ms ? g_frame_start_ms : esp_timer_get_time()/1000;
+  memcpy(fr.mm, g_ranges_mm, sizeof(fr.mm));
+  if (xQueueSend(g_scan_queue, &fr, 0) != pdTRUE) { scan_frame_t old; xQueueReceive(g_scan_queue,&old,0); g_scan_dropped++; xQueueSend(g_scan_queue,&fr,0); }
 }
 static void relay_node(const uint8_t *b) {
     g_nodes++;
-    if (!g_ranges_init) { for (int i = 0; i < 360; i++) g_ranges[i] = -1; g_ranges_init = true; }
-    if (b[0] & 0x01) { relay_send_scan(); for (int i = 0; i < 360; i++) g_ranges[i] = -1; }
-    float angle = ((b[1] >> 1) | (b[2] << 7)) / 64.0f;
-    float dist = ((b[3] | (b[4] << 8)) / 4.0f) / 1000.0f;
-    int idx = (int)(angle + 0.5f) % 360;
-    if (dist > 0) g_ranges[idx] = dist;
+    if (!g_ranges_init) { for (int i = 0; i < 360; i++) g_ranges_mm[i] = -1; g_ranges_init = true; g_frame_start_ms = esp_timer_get_time()/1000; }
+    if (b[0] & 0x01) { relay_enqueue_scan(); for (int i = 0; i < 360; i++) g_ranges_mm[i] = -1; g_frame_start_ms = esp_timer_get_time()/1000; }
+    int angle_q6 = (b[1] >> 1) | (b[2] << 7);
+    int dist_mm = (b[3] | (b[4] << 8)) / 4;
+    int idx = ((angle_q6 + 32) / 64) % 360;
+    if (dist_mm > 0 && dist_mm < 32767) g_ranges_mm[idx] = (int16_t)dist_mm;
 }
 static void relay_motor_scan(bool on) {
     xSemaphoreTake(g_lock, portMAX_DELAY);
@@ -1856,7 +1863,7 @@ static void relay_do_start(int fd, uint32_t session_req, const char *why) {
     if (g_recording && (session_req == 0 || session_req == g_session)) {
         int64_t now = esp_timer_get_time();
         int64_t last_rx = g_last_rx_us ? g_last_rx_us : g_rec_start_us;
-        if (!g_motor_on || (last_rx && now - last_rx > 2000000)) {
+        if (!g_motor_on || (last_rx && now - last_rx > 1200000)) {
             relay_log_web("ESP start duplicate: self-heal motor+scan");
             relay_motor_scan(true);
         } else {
@@ -1960,7 +1967,7 @@ static void relay_status_task(void *arg) { (void)arg; while (1) {
     int64_t now = esp_timer_get_time();
     int64_t last_rx = g_last_rx_us ? g_last_rx_us : g_rec_start_us;
     if (g_recording && g_vcp && last_rx && now - last_rx > 2000000 &&
-        now - g_last_retry_us > 5000000) {
+        now - g_last_retry_us > 3000000) {
         g_last_retry_us = now; g_retry_count++;
         char m[160];
         snprintf(m, sizeof(m), "ESP watchdog: USB silent %lldms, retry scan #%u (A5 25->motor->A5 20)",
@@ -1996,6 +2003,7 @@ static void relay_start(void) {
     httpd_uri_t ex = {}; ex.uri = "/example"; ex.method = HTTP_GET; ex.handler = relay_example;
     httpd_register_uri_handler(g_http, &ex);
     xTaskCreate(relay_status_task, "relay_status", 3072, NULL, 3, NULL);
+    xTaskCreate(relay_scan_tx_task, "scan_tx", 6144, NULL, 6, NULL);
     ESP_LOGI(TAG, "relay page ready");
 }
 
@@ -2007,7 +2015,8 @@ extern "C" void app_main(void)
     g_wifi_evt = xEventGroupCreate();
     g_usb_tx_sb = xStreamBufferCreate(24 * 1024, 1);
     g_ts_queue = xQueueCreate(16, sizeof(scan_ts_event_t));
-    assert(g_lock && g_data_lock && g_dev_disconnected_sem && g_wifi_evt && g_usb_tx_sb && g_ts_queue);
+    g_scan_queue = xQueueCreate(8, sizeof(scan_frame_t));
+    assert(g_lock && g_data_lock && g_dev_disconnected_sem && g_wifi_evt && g_usb_tx_sb && g_ts_queue && g_scan_queue);
 
     ESP_LOGI(TAG, "=== A1 bridge (USB Host + WiFi TCP, DHCP/mDNS) start ===");
 
